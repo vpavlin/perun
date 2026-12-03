@@ -20,7 +20,7 @@ import { sendAnnotation, syncRun } from "./runSync";
 import { ensureNode, onMessage, getDeviceId, deliveryAvailable, currentFingerprint } from "./delivery";
 import { loadIdentity } from "./identityStore";
 import { replicatePending, replicateBlob } from "./blob";
-import { catchupLadder, onSyncReq } from "./catchup";
+import { catchupNow, catchupChanged, stopCatchup, onSyncReq } from "./catchup";
 
 export type AnnotationKind = "text" | "photo" | "voice" | "delete" | "edit";
 
@@ -120,6 +120,7 @@ function insert(a: Annotation, synced: boolean): Promise<boolean> {
     list.push({ ...a, synced });
     await writeRaw(a.runId, list);
     notifyChange(a.runId);
+    catchupChanged(); // paced catch-up: our log moved
     return true;
   });
 }
@@ -348,7 +349,7 @@ export async function syncRunFull(run: Run, onStatus?: (s: string) => void): Pro
   if (blobs.size) parts.push(`${media} media${mediaFail ? ` (${mediaFail} failed)` : ""}`);
   const bad = notesFail + mediaFail;
   onStatus?.(`${bad ? "Synced with issues" : "Synced ✓"} — ${parts.join(" · ")}${fp ? ` · ${fp}` : ""}`);
-  catchupLadder(); // also RBSR-reconcile so we pull anything peers have that we lack
+  catchupNow(); // also RBSR-reconcile so we pull anything peers have that we lack
 }
 
 // Node start retry: a failed first start (offline at launch, shared node not up yet…)
@@ -396,7 +397,7 @@ export async function startAnnotationReceive(): Promise<() => void> {
       delay = START_RETRY_MIN_MS;
       void resendUnsynced();
       void replicatePending(); // push any on-device blobs the server doesn't have yet
-      catchupLadder();         // RBSR: reconcile the annotation log with peers (0/3/10/25s)
+      catchupNow();            // RBSR: reconcile the annotation log with peers (paced rounds)
     } catch {
       // node couldn't start — the listener stays registered; retry with backoff
       if (stopped) return;
@@ -407,13 +408,16 @@ export async function startAnnotationReceive(): Promise<() => void> {
     }
   };
   const appSub = AppState.addEventListener("change", (st) => {
-    if (st === "active") void tryStart();
+    if (st !== "active") return;
+    if (up) catchupNow(); // back in the foreground: one round now, frequent until converged
+    else void tryStart();
   });
   await tryStart();
   return () => {
     stopped = true;
     if (timer) clearTimeout(timer);
     appSub.remove();
+    stopCatchup();
     off();
   };
 }

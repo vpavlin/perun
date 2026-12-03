@@ -32,11 +32,36 @@ function buildFp(from, ids, lo, hi, buckets) {
 export function buildInitial(myEvents, from, buckets = 8) {
     return buildFp(from, sortedIds(myEvents), undefined, undefined, buckets);
 }
+// A frame comes from other peers, so its shape is checked first (parity with catchup.hpp).
+export function frameWellFormed(x) {
+    if (!x || typeof x !== "object" || Array.isArray(x))
+        return false;
+    const m = x;
+    const optStr = (k) => m[k] === undefined || typeof m[k] === "string";
+    const strs = (k) => Array.isArray(m[k]) && m[k].every((v) => typeof v === "string");
+    if (typeof m.t !== "string" || !optStr("from") || !optStr("to") || !optStr("lo") || !optStr("hi"))
+        return false;
+    if (m.t === "fp") {
+        if (!strs("fps") || !strs("bounds"))
+            return false;
+        const k = m.fps.length;
+        return k === 0 || m.bounds.length + 1 >= k;
+    }
+    if (m.t === "ids" || m.t === "need")
+        return strs("ids");
+    return true; // other types are ignored by respond()
+}
+/** True for the fp that opens a round (the whole range, to everyone), not a sub-range reply. */
+export function isRoot(m) {
+    return frameWellFormed(m) && m.t === "fp" && m.lo === undefined && m.hi === undefined && m.to === undefined;
+}
 /** Pure state-machine step: process one incoming message against my set. */
 export function respond(myEvents, msg, me, threshold = 8, buckets = 8) {
     const step = { replies: [], serve: [] };
-    if (!msg || msg.from === me)
+    if (!frameWellFormed(msg) || msg.from === me)
         return step;
+    if (msg.to !== undefined && msg.to !== me)
+        return step; // addressed to someone else (ADR 0021)
     const byId = new Map(myEvents.map((e) => [e.id, e]));
     const mine = sortedIds(myEvents);
     if (msg.t === "fp") {
@@ -78,5 +103,8 @@ export function respond(myEvents, msg, me, threshold = 8, buckets = 8) {
             if (byId.has(id))
                 step.serve.push(byId.get(id));
     }
+    if (msg.from)
+        for (const r of step.replies)
+            r.to = msg.from;
     return step;
 }
