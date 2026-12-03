@@ -19,6 +19,7 @@
 #include "run_store.h"
 #include "logos_sync/event.hpp"    // Event, HLC, Clock, mergeEvents
 #include "logos_sync/catchup.hpp"  // RBSR buildInitial() / respond()
+#include "logos_sync/pace.hpp"     // when to open a round (loam-sync ADR 0021)
 
 class QNetworkAccessManager;
 class QTimer;
@@ -135,7 +136,11 @@ private:
   std::vector<logos_sync::Event> annEventsVec() const;
   void sendSyncReq();                              // publish buildInitial() over the topic
   void onSyncReq(const nlohmann::json &msg);       // respond(): serve + reply
-  void catchupLadder();                            // 0/3/10/25s re-publish after Connected
+  void catchupLadder();                            // one round now, then paced (m_pace on m_paceTimer)
+  // When to open a catch-up round, and annotations asked for / served a moment ago (ADR 0021).
+  logos_sync::catchup::Pacer m_pace;
+  logos_sync::catchup::Recent m_asked, m_served;
+  QTimer *m_paceTimer = nullptr;
 
   // ---- Embedded media hub ----
   void startBlobServer();
