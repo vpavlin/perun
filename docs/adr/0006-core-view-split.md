@@ -75,8 +75,13 @@ not rely on them (events are unreliable on desktop — same finding as kym/scala
 
 **Hub mode** (headless), mirroring kym_core:
 - `PERUN_CORE_DATA` — data dir (else `$HOME/.perun-core`); holds `runs.db`,
-  `pair.key`, `blob.json`, `blobs/`.
-- `PERUN_DEVICE_ID` — SDS senderId / author id (else a persisted friendly name).
+  `pair.key`, `device.json`, `blob.json`, `blobs/`.
+- `PERUN_DEVICE_ID` — SDS senderId / author id. Unset: a per-install id
+  (`desktop-` + 16 random hex) generated once and kept in `<dataDir>/device.json`
+  (0.11.1; before it every desktop was `perun-desktop`, so two desktops ignored each
+  other's catch-up). An install that had data before 0.11.1 records `perun-desktop` as
+  a `previous` id: it counts as its own for ownership (`mine` on annotations), never as
+  itself on the wire.
 - `PERUN_HUB` — enables a self-driven `QTimer` (headless has no view to pump the
   bootstrap poll) and writes a `<dataDir>/hub.json` heartbeat; sets `hubMode` on the
   loam cfg.
