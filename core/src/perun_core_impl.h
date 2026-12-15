@@ -13,6 +13,7 @@
 
 #include "logos_module_context.h"
 
+#include "device_id.h"
 #include "geo.h"
 #include "perun_identity.h"
 #include "run_analytics.h"
@@ -106,6 +107,8 @@ protected:
 
 private:
   void bootstrap();
+  void resolveDataDir();            // m_dataDir (+ legacy-store adoption)
+  void loadDeviceId();              // env PERUN_DEVICE_ID or <dataDir>/device.json
   void openStoreAndLoad();
   // If the (stable) data dir has no runs yet, adopt a legacy perun store found on
   // disk (old ui_qml module's AppDataLocation etc.) so an update/split never loses
@@ -167,7 +170,8 @@ private:
   bool m_nodeReady = false;
   perun::RunStore m_store;
   QString m_dataDir;
-  QString m_deviceId;
+  QString m_deviceId;                // current id (wire self, author, HLC dev)
+  perun::DeviceId m_device;          // + this install's earlier ids (ownership only)
   bool m_hub = false;
 
   // Pairing identity: the shared secret derives our content topic + payload key.
@@ -211,5 +215,6 @@ private:
   // Helpers to fold-then-emit.
   void publishRuns();
   void publishAnnotations();
+  QJsonObject withMine(const QJsonObject &a) const;
   void setStatusStr(const QString &s);
 };

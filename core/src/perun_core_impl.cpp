@@ -85,9 +85,10 @@ perun::Track makeSyntheticTrack(int seconds, int hz) {
 
 void PerunCoreImpl::onContextReady() {
   m_hub = qEnvironmentVariableIsSet("PERUN_HUB");
-  m_deviceId = qEnvironmentVariableIsSet("PERUN_DEVICE_ID")
-                   ? qEnvironmentVariable("PERUN_DEVICE_ID")
-                   : QStringLiteral("perun-desktop");
+  // Order: the data dir, then the device id (it lives there), THEN the clock (seeded with
+  // the id), THEN the store (loading annotations advances the clock).
+  resolveDataDir();
+  loadDeviceId();
   logEvent(std::string("onContextReady — hub=") + (m_hub ? "1" : "0") +
            " device=" + m_deviceId.toStdString());
   m_clock = std::make_unique<logos_sync::Clock>(m_deviceId.toStdString());
@@ -138,7 +139,32 @@ void PerunCoreImpl::loadOrCreateSecret() {
   applyIdentity(secret);
 }
 
-void PerunCoreImpl::openStoreAndLoad() {
+// PERUN_DEVICE_ID wins (hubs, tests). Otherwise a per-install id from <dataDir>/device.json,
+// generated on first start. It used to be the constant "perun-desktop" for every desktop,
+// and catch-up ignores frames `from` its own id - so two desktops never caught each other up.
+void PerunCoreImpl::loadDeviceId() {
+  const QString env = qEnvironmentVariable("PERUN_DEVICE_ID");
+  if (!env.isEmpty() && perun::validDeviceId(env.toStdString())) {
+    m_device = perun::DeviceId{};
+    m_device.id = env.toStdString();
+    m_deviceId = env;
+    return;
+  }
+  if (!env.isEmpty())
+    logEvent("PERUN_DEVICE_ID invalid (allowed: A-Z a-z 0-9 - _ . :, max 128) - ignored");
+  // An install that already has data authored it as "perun-desktop": keep that as an
+  // earlier id of THIS install (ownership of local data, not catch-up self).
+  const bool existing = QFileInfo::exists(m_dataDir + QStringLiteral("/runs.db")) ||
+                        QFileInfo::exists(m_dataDir + QStringLiteral("/pair.key"));
+  m_device = perun::loadOrCreateDeviceId(m_dataDir.toStdString(), existing);
+  m_deviceId = QString::fromStdString(m_device.id);
+  if (m_device.created)
+    logEvent(std::string("generated device id ") + m_device.id +
+             (existing ? " (upgrade: previous perun-desktop)" : "") +
+             (m_device.persisted ? "" : " - NOT saved (device.json unwritable)"));
+}
+
+void PerunCoreImpl::resolveDataDir() {
   // PERUN_CORE_DATA wins (the hub sets it, kym-style). Otherwise a STABLE,
   // module-independent location ($XDG_DATA_HOME/perun) — NOT Basecamp's per-module
   // AppDataLocation, which the core/view split moved and so lost the user's runs +
@@ -156,7 +182,9 @@ void PerunCoreImpl::openStoreAndLoad() {
   QDir().mkpath(m_dataDir);
   migrateLegacyDataIfEmpty(); // adopt an existing store if this one is empty
   logEvent("data dir = " + m_dataDir.toStdString());
+}
 
+void PerunCoreImpl::openStoreAndLoad() {
   if (!m_store.open((m_dataDir + QStringLiteral("/runs.db")).toStdString())) {
     logEvent("run store open failed");
     return;
@@ -627,6 +655,15 @@ void PerunCoreImpl::applyEditToTarget(const QString &runId, const QString &targe
   m_annotations[runId].insert(target, obj);
 }
 
+// View copy of an annotation + "mine": authored by this install under its current id OR an
+// earlier one (pre-0.11.1 desktops all wrote "perun-desktop"). Local only - not on the wire.
+QJsonObject PerunCoreImpl::withMine(const QJsonObject &a) const {
+  QJsonObject v = a;
+  v.insert(QStringLiteral("mine"),
+           perun::isOwnAuthor(m_device, a.value(QStringLiteral("author")).toString().toStdString()));
+  return v;
+}
+
 void PerunCoreImpl::publishAnnotations() {
   QJsonObject out;
   for (auto it = m_annotations.constBegin(); it != m_annotations.constEnd(); ++it) {
@@ -640,7 +677,7 @@ void PerunCoreImpl::publishAnnotations() {
     });
     QJsonArray arr;
     for (const QJsonObject &o : list)
-      arr.append(o);
+      arr.append(withMine(o));
     out.insert(it.key(), arr);
   }
   const QString j = QString::fromUtf8(QJsonDocument(out).toJson(QJsonDocument::Compact));
@@ -990,8 +1027,12 @@ std::string PerunCoreImpl::snapshot() {
       blePeers = b.value(QStringLiteral("peers")).toInt();
     }
   }
+  QJsonArray prevIds;
+  for (const std::string &p : m_device.previous)
+    prevIds.append(QString::fromStdString(p));
   const QJsonObject diag{
       {"deviceId", m_deviceId},
+      {"previousDeviceIds", prevIds},           // this install's earlier ids (ownership only)
       {"hub", m_hub},
       {"nodeReady", m_nodeReady},
       {"peers", static_cast<double>(peers)},   // -1 = metrics not yet in
@@ -1031,7 +1072,7 @@ std::string PerunCoreImpl::snapshot() {
     });
     QJsonArray arr;
     for (const QJsonObject &o : list)
-      arr.append(o);
+      arr.append(withMine(o));
     anns.insert(it.key(), arr);
   }
   out.insert(QStringLiteral("annotations"), anns);
