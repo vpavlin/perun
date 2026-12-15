@@ -25,12 +25,14 @@ int main() {
   ok(!cu(R"({"v":2,"t":["fp"]})"), "non-string t rejected");
   ok(!cu(R"("fp")"), "non-object rejected");
 
-  // The unguarded respond() really throws on what the guard rejects (the crash being fixed).
+  // Since loam-sync 5e9bdc0 respond() checks the frame itself: what the guard rejects is ignored,
+  // never thrown on (before, it threw straight out of the receive path).
   std::vector<logos_sync::Event> mine(2); mine[0].id = "a"; mine[1].id = "b";
   bool threw = false;
-  try { logos_sync::catchup::respond(mine, json::parse(R"({"v":2,"t":"ids","from":"p","ids":[5]})"), "me"); }
+  logos_sync::catchup::Step st;
+  try { st = logos_sync::catchup::respond(mine, json::parse(R"({"v":2,"t":"ids","from":"p","ids":[5]})"), "me"); }
   catch (const json::exception&) { threw = true; }
-  ok(threw, "respond() throws on a numeric id (the guarded crash)");
+  ok(!threw && st.replies.empty() && st.serve.empty(), "respond() ignores a numeric id");
 
   // Every frame a real reconciliation produces passes.
   std::vector<logos_sync::Event> a, b;

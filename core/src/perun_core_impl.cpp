@@ -420,26 +420,14 @@ void PerunCoreImpl::bootstrap() {
     }
   });
 
-  // FLEET = logos.test (cluster 2). Matches kym_core's proven createNode shape for the
-  // custom Reliable-Channels delivery (8ad99f10): {mode, preset, entryNodes:[...]} — this
-  // delivery's parser REJECTS `messagingOverrides` (the old v0.1.3/v0.2.0 shape) and accepts
-  // TOP-LEVEL entryNodes (the 6 logos.test fleet nodes) as explicit bootstrap peers, which is
-  // what actually meshes the node reliably (preset discv5 alone peer-drops). A standalone hub
-  // adds tcpPort/discv5UdpPort via PERUN_DELIVERY_CFG (camelCase, this delivery's schema); the
-  // crib shares one node (first createNode wins) so the cores need no per-core ports there.
-  // useChannels/hubMode are loam-only flags loam_core strips before forwarding the rest.
-  QJsonArray entryNodes{
-      "/dns4/node-01.do-ams3.logos.test.status.im/tcp/30303/p2p/16Uiu2HAmQ9X2xDfPG3uL77V9piYDhjq14JhKCtcmNYsTMKNqrKCj",
-      "/dns4/node-02.do-ams3.logos.test.status.im/tcp/30303/p2p/16Uiu2HAmB8NYprrfQrgWVzsJtYWkfjsXbmJEGNMG6othXsQ53BwG",
-      "/dns4/node-01.gc-us-central1-a.logos.test.status.im/tcp/30303/p2p/16Uiu2HAmF8WtwGPmeGHgYAX2277jHgy5cW9F7zsB8EqUjBZQAZQ3",
-      "/dns4/node-02.gc-us-central1-a.logos.test.status.im/tcp/30303/p2p/16Uiu2HAmUuXhUW9bdJpzN1kfDziFiUZo4bszTk66cvr7uuyCHXR7",
-      "/dns4/node-01.ac-cn-hongkong-c.logos.test.status.im/tcp/30303/p2p/16Uiu2HAmL3oU95jh1BZHozn3uNhx8HEneirgr8M1jEAapzXGDqRF",
-      "/dns4/node-02.ac-cn-hongkong-c.logos.test.status.im/tcp/30303/p2p/16Uiu2HAm28CoBZjpyxsanC8tQpbvZ7bZJnVYuB1EgFzb571qpWsV"};
+  // FLEET = logos.test (cluster 2). No pinned entry nodes: loam_core (>= 0.8.1) knows the fleet's
+  // current ones (the logos.test node keys were rotated on 2026-11-27 and every pinned copy went
+  // stale). A standalone hub adds ports or entryNodes via PERUN_DELIVERY_CFG. useChannels/hubMode
+  // are loam-only flags loam_core strips before forwarding the rest.
   QJsonObject cfg{
       {"mode", "Core"},
       {"preset", "logos.test"},
       {"relay", true},
-      {"entryNodes", entryNodes},
       {"useChannels", true},
       {"hubMode", m_hub}};
   // Diagnostic override, merged over the default (top-level keys), no rebuild — the
@@ -678,6 +666,8 @@ void PerunCoreImpl::trackAnnEvent(const QJsonObject &a) {
   e.hlc.dev = e.dev;
   e.payload = nlohmann::json::parse(
       QJsonDocument(a).toJson(QJsonDocument::Compact).toStdString(), nullptr, false);
+  if (!m_annRaw.count(id))
+    m_pace.changed(nowMs());
   m_annRaw[id] = e;
   if (m_clock)
     m_clock->receive(e.hlc);
@@ -709,8 +699,33 @@ void PerunCoreImpl::sendSyncReq() {
 
 // Respond to an incoming fp/ids/need: serve the annotations the peer lacks (over the
 // normal ANNOTATION wire, deterministic seal → dedups) + publish any range replies.
+// Replies are addressed to the asker (loam-sync ADR 0021); a peer's matching round counts as ours,
+// and when several holders answer one round each annotation is asked for and served once.
 void PerunCoreImpl::onSyncReq(const nlohmann::json &msg) {
-  const auto step = logos_sync::catchup::respond(annEventsVec(), msg, m_deviceId.toStdString());
+  auto step = logos_sync::catchup::respond(annEventsVec(), msg, m_deviceId.toStdString());
+  const long long now = nowMs();
+  if (logos_sync::catchup::isRoot(msg) && msg.value("from", std::string()) != m_deviceId.toStdString()) {
+    if (step.replies.empty() && step.serve.empty())
+      m_pace.heardSame();
+    else
+      m_pace.heardDifferent(msg, now);
+  }
+  for (auto &r : step.replies)
+    if (r.value("t", std::string()) == "need") {
+      nlohmann::json ids = nlohmann::json::array();
+      for (const auto &x : r["ids"])
+        if (m_asked.fresh(x.get<std::string>(), now))
+          ids.push_back(x);
+      r["ids"] = ids;
+    }
+  step.replies.erase(std::remove_if(step.replies.begin(), step.replies.end(),
+                                    [](const nlohmann::json &r) {
+                                      return r.value("t", std::string()) == "need" && r["ids"].empty();
+                                    }),
+                     step.replies.end());
+  step.serve.erase(std::remove_if(step.serve.begin(), step.serve.end(),
+                                  [&](const logos_sync::Event &e) { return !m_served.fresh(e.id, now); }),
+                   step.serve.end());
   for (const auto &e : step.serve) {
     const QJsonObject a =
         QJsonDocument::fromJson(QByteArray::fromStdString(e.payload.dump())).object();
@@ -736,15 +751,20 @@ void PerunCoreImpl::onSyncReq(const nlohmann::json &msg) {
              std::to_string(step.replies.size()));
 }
 
-// Re-publish our fingerprint at 0/3/10/25s after Connected — the fleet mesh takes
-// ~10s to form, and a single early request is lost (scala's ladder, ADR 0004).
+// One round now, then PACED (loam-sync ADR 0021): the next 7-15 s later (covers the mesh still
+// forming), then doubling up to 10 min while nothing happens, shorter again when an annotation
+// arrives or a peer disagrees. Replaces the 3/10/25 s ladder, after which a drop was never repaired.
 void PerunCoreImpl::catchupLadder() {
   sendSyncReq();
-  for (int ms : {3000, 10000, 25000})
-    QTimer::singleShot(ms, [this]() {
-      if (m_nodeReady)
-        sendSyncReq();
-    });
+  m_pace.reset(nowMs());
+  if (m_paceTimer)
+    return;
+  m_paceTimer = new QTimer();
+  QObject::connect(m_paceTimer, &QTimer::timeout, [this]() {
+    if (m_nodeReady && m_pace.due(nowMs(), m_annRaw.empty()))
+      sendSyncReq();
+  });
+  m_paceTimer->start(5000);
 }
 
 std::string PerunCoreImpl::configureBlobServer(std::string url, std::string token) {

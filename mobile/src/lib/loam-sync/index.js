@@ -5,7 +5,8 @@
 export { compareHlc, Clock } from "./event.js";
 export { mergeEvents, mergeOne } from "./merge.js";
 export { toItems, reconcile, fingerprintIds } from "./reconcile.js";
-export { buildInitial, respond } from "./catchup.js";
+export { buildInitial, respond, isRoot, frameWellFormed } from "./catchup.js";
+export { Pacer, Recent } from "./pace.js";
 // Optional authenticity layer (docs/adr/0008) — off unless you sign. The app owns key
 // storage + RNG and injects a Signer; the library never holds a private key.
 export { SoftwareSigner, signEvent, signEventAsync, verifyEvent, isSigned, canonicalMessage, address, hex, fromHex, utf8Bytes, } from "./signing.js";
